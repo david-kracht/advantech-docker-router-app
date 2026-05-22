@@ -1,0 +1,25 @@
+# =============================================================================
+# Advantech Router App — Docker Updater & Repackager
+# =============================================================================
+
+# --- Build workspace (downloaded archives + extracted contents) ---
+build_workspace/advantech_base/
+build_workspace/docker_new/
+build_workspace/*.tgz
+build_workspace/docker-compose-*
+
+# --- Output (built / repackaged router app packages) ---
+output/*.tgz
+output/*.tar.gz
+
+# Keep the empty directory stubs so git tracks the folder structure
+!build_workspace/.gitkeep
+!output/.gitkeep
+
+# --- OS / Editor artefacts ---
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
