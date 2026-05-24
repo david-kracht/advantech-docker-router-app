@@ -262,6 +262,26 @@ bash scripts/04_test_emulated.sh --keep
 docker exec -it router-sim-rbv3 /bin/sh    # adjust platform suffix as needed
 ```
 
+> [!NOTE]
+> **DinD (Docker-in-Docker) Testing in Emulation:**
+> Since the automated test suite terminates the background `dockerd` process when the tests finish (to clean up the environment), you must manually start `dockerd` inside your interactive shell session if you want to run `docker ps` or pull containers.
+>
+> **Option A: Start dockerd manually in the background**
+> Inside the container shell (`docker exec -it router-sim-rbv3 /bin/sh`), run:
+> ```bash
+> mkdir -p /var/run /var/log
+> dockerd --iptables=false --storage-driver=vfs --data-root=/opt/docker/root --exec-root=/var/run/docker --pidfile=/var/run/docker.pid >/var/log/dockerd.log 2>&1 &
+> ```
+> Once started, all docker commands (`docker ps`, `docker run`, `docker compose`) will be fully operational!
+> 
+> **Option B: Run a fresh, dedicated interactive DinD session**
+> Alternatively, you can start a fresh container session where `dockerd` starts automatically in the background, dropping you directly into a functional shell:
+> ```bash
+> docker run --rm -it --privileged --platform linux/arm/v7 \
+>   router-sim-rbv3:latest \
+>   /bin/sh -c "mkdir -p /var/run && dockerd --iptables=false --storage-driver=vfs --data-root=/opt/docker/root --exec-root=/var/run/docker >/var/log/dockerd.log 2>&1 & sleep 2 && exec /bin/sh"
+> ```
+
 ### Step 5 — Install on the Router
 
 Upload the resulting `.tgz` via the Advantech router web UI:

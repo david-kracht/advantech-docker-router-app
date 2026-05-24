@@ -210,6 +210,7 @@ if [ -d "${FIRMWARE_SRC_DIR}/rootfs/${TARGET_PLATFORM}/dev" ]; then
 fi
 
 echo "🧹 Cleaning up any stale compilation directories..."
+rm -rf "${FIRMWARE_SRC_DIR}/rootfs/${TARGET_PLATFORM}/dev.old."*
 rm -rf "${FIRMWARE_SRC_DIR}/rpm/${TARGET_PLATFORM}/BUILD/iptables-"*
 rm -rf "${FIRMWARE_SRC_DIR}/rpm/${TARGET_PLATFORM}/BUILD/ebtables-"*
 mkdir -p "${FIRMWARE_SRC_DIR}/rootfs/${TARGET_PLATFORM}/dev"
