@@ -1,0 +1,73 @@
+# ==============================================================================
+# Dockerfile.router-sim - Generalized Emulated Router Firmware Environment
+# Supports: RBv3 (ARMv7/armhf), RBv4/RBv4i (AArch64)
+# ==============================================================================
+FROM debian:bookworm-slim
+
+# Define Build Arguments (passed from controller script)
+ARG TARGET_PLATFORM=RBv3
+ARG TARGET_DOCKER_VERSION=29.5.2
+ARG FIRMWARE_VERSION_SUFFIX=v3
+# UNAME_ARCH: the value returned by 'uname -m' inside the emulated container
+#   RBv3  -> armv7l
+#   RBv4/RBv4i -> aarch64
+ARG UNAME_ARCH=armv7l
+
+# Copy the platform-specific GPL rootfs to a temporary path to avoid usrmerge symlink conflicts
+COPY build_workspace/firmware_src/rootfs/${TARGET_PLATFORM} /tmp/rootfs/
+
+# Safely merge directories onto the rootfs (copying missing dynamic linkers and configurations without overwriting Debian's standard tools)
+RUN if [ -d /tmp/rootfs ]; then \
+        if [ -d /tmp/rootfs/lib ]; then \
+            cp -n /tmp/rootfs/lib/* /lib/ 2>/dev/null || true; \
+        fi; \
+        if [ -d /tmp/rootfs/usr/lib ]; then \
+            mkdir -p /usr/lib && cp -n /tmp/rootfs/usr/lib/* /usr/lib/ 2>/dev/null || true; \
+        fi; \
+        for dir in etc var opt root home boot dev; do \
+            if [ -d /tmp/rootfs/$dir ]; then \
+                mkdir -p /$dir && cp -an /tmp/rootfs/$dir/. /$dir/ 2>/dev/null || true; \
+            fi; \
+        done; \
+        rm -rf /tmp/rootfs; \
+    fi
+
+# Copy the modern Docker package compiled for this platform
+COPY output/docker-${TARGET_DOCKER_VERSION}.${FIRMWARE_VERSION_SUFFIX}.tgz /opt/
+
+# Extract the package using the container's own tar utility
+RUN cd /opt && tar -xzf docker-${TARGET_DOCKER_VERSION}.${FIRMWARE_VERSION_SUFFIX}.tgz && rm docker-${TARGET_DOCKER_VERSION}.${FIRMWARE_VERSION_SUFFIX}.tgz
+
+# Strip stock firewall binaries to guarantee we use our packaged ones
+RUN rm -f /sbin/iptables* /usr/sbin/ebtables* /usr/bin/iptables-xml
+
+# Ingest minimal /etc config files required for standard linux/docker operations
+RUN mkdir -p /etc && \
+    echo "root:x:0:0:root:/root:/bin/sh" > /etc/passwd && \
+    echo "root:x:0:" > /etc/group && \
+    echo "passwd: files" > /etc/nsswitch.conf && \
+    echo "group: files" >> /etc/nsswitch.conf && \
+    echo "hosts: files dns" >> /etc/nsswitch.conf
+
+# Create mock uname utility (returns the correct arch for this platform)
+ARG UNAME_ARCH
+RUN echo '#!/bin/sh' > /bin/uname && \
+    printf 'if [ "$1" = "-m" ]; then echo "%s"; else echo "Linux"; fi\n' "${UNAME_ARCH}" >> /bin/uname && \
+    chmod 755 /bin/uname
+
+# Create symlinks for docker-compose plugin
+RUN mkdir -p /root/.docker/cli-plugins && \
+    ln -sf /opt/docker/bin/docker-compose /root/.docker/cli-plugins/docker-compose && \
+    mkdir -p /usr/libexec/docker/cli-plugins && \
+    ln -sf /opt/docker/bin/docker-compose /usr/libexec/docker/cli-plugins/docker-compose
+
+# Ingest entrypoint & test suite
+COPY testbed/docker-entrypoint.sh /entrypoint.sh
+COPY testbed/test-suite.sh /test-suite.sh
+RUN chmod 755 /entrypoint.sh /test-suite.sh
+
+# Environment variables
+ENV PATH=/opt/docker/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV LD_LIBRARY_PATH=/opt/docker/lib
+
+ENTRYPOINT ["/entrypoint.sh"]

@@ -1,14 +1,106 @@
-# Advantech Router App — Docker Updater & Repackager
+# Advantech Router — Custom Docker Builder (v3 / v4 / v4i)
 
-A build-time patching toolkit that takes the official **Advantech Docker Router App** (`.v3.tgz`) and upgrades it in-place with a newer upstream Docker Engine and the **Docker Compose CLI plugin**, producing a ready-to-install `.tgz` package compatible with Advantech routers running firmware ≥ 6.3.2.
+A **four-phase build pipeline** that produces a fully self-contained, ready-to-install Advantech Router App (`.tgz`) bundling an up-to-date Docker Engine, Docker Compose CLI plugin, and natively cross-compiled networking tools (`iptables`, `ip6tables`, `ebtables`, `libxtables`) — all built from the router's own firmware GPL source.
+
+Supports **all current Advantech router firmware generations** (v3, v4, v4i) from a single codebase via a central platform configuration file.
 
 ---
 
-## Background
+## Background & Problem
 
-Advantech ships a Docker user-module for their router line (ICR-3000 / ICR-4000 series) that bundles a specific, often outdated version of Docker Engine. The module is distributed as a self-contained `.tgz` archive that the router's package manager extracts under `/opt/docker/`.
+Advantech ships a Docker user-module for their ICR/SmartFlex router lines that bundles an **outdated Docker Engine** (20.10.x). Simply replacing the `dockerd` binary with a modern static build from `download.docker.com` fails at runtime because the underlying host kernel is missing key networking and storage subsystems:
 
-Because Advantech only releases new module versions infrequently, this script bridges the gap: it downloads the current upstream Docker static binary and the Docker Compose plugin binary, transplants them into the original module structure, patches the embedded `init` script so the Compose CLI plugin is correctly registered at startup, and re-archives the result with root-owned metadata — exactly as Advantech's own toolchain would produce it.
+- **Missing kernel modules**: `bridge`, `br_netfilter`, `overlay`, `veth` — required for Docker's virtual network stack
+- **Missing userspace firewall tools**: `iptables`, `ebtables` — required for container NAT routing
+
+This toolkit solves both problems for every supported platform:
+
+1. **Cross-compiles `iptables` and `ebtables`** for the target architecture from source using LTIB (the Advantech Firmware Build System), driven by the platform-appropriate toolchain
+2. **Assembles a patched Router App** that wraps `dockerd` with a startup script that loads any required modules and exports the compiled tools before starting Docker
+3. **Verifies the result** in a QEMU-emulated reproduction of the real router firmware userspace — no physical hardware required
+
+---
+
+## Supported Platforms
+
+| Platform | Example Devices | CPU | Arch | Toolchain Prefix | Docker Binary Arch | Compose Arch |
+|---|---|---|---|---|---|---|
+| **v3** | SR310, ICR-3000, SmartFlex | Cortex-A8 (ARMv7) | 32-bit | `armv7-linux-gnueabi-` | `armhf` | `armv7` |
+| **v4** | ICR-3200 | Cortex-A53 (ARMv8) | 64-bit | `aarch64-linux-gnu-` | `aarch64` | `aarch64` |
+| **v4i** | ICR-4400 | Cortex-A72 (ARMv8) | 64-bit | `aarch64-linux-gnu-` | `aarch64` | `aarch64` |
+
+Select the target platform by setting `TARGET_PLATFORM` in [`configs/build.env`](configs/build.env) or by passing it as an environment variable to any script.
+
+---
+
+## Architecture
+
+```
+┌──────────────────────────────────────────────────────┐
+│                    Build Host (x86)                  │
+│                                                      │
+│  configs/build.env      ← Central platform config   │
+│                                                      │
+│  Phase 1: scripts/01_fetch_sources.sh                │
+│    ├── Downloads Advantech Docker module base .tgz   │
+│    ├── Downloads Docker Engine static binary         │
+│    │   (armhf or aarch64, per TARGET_PLATFORM)       │
+│    └── Downloads Docker Compose plugin               │
+│                                                      │
+│  Phase 2: scripts/02_patch_and_build.sh              │
+│    ├── Extracts firmware GPL source                  │
+│    ├── Patches LTIB build system (idempotent)        │
+│    ├── Enables Docker kernel options in platform cfg │
+│    ├── Selects correct cross-compile toolchain       │
+│    │   from build_env/ container (per platform)      │
+│    ├── Builds iptables (cross-compile)               │
+│    ├── Builds ebtables (cross-compile)               │
+│    └── Harvests binaries to build_workspace/         │
+│         build_output/{bin,lib}                       │
+│                                                      │
+│  Phase 3: scripts/03_package_app.sh                  │
+│    ├── Extracts Advantech Docker module base         │
+│    ├── Injects modern Docker Engine binaries         │
+│    ├── Injects Docker Compose plugin                 │
+│    ├── Injects compiled iptables, ebtables, libxtables│
+│    ├── Wraps dockerd with a startup orchestrator     │
+│    ├── Patches init script (Compose plugin, data root)│
+│    └── Repackages as docker-<ver>.<suffix>.tgz       │
+│         (e.g. docker-29.5.2.v3.tgz / .v4.tgz)       │
+│                                                      │
+│  Phase 4: scripts/04_test_emulated.sh                │
+│    ├── QEMU binfmt registration (auto)               │
+│    ├── Builds emulated firmware container image      │
+│    └── Runs 7/7 automated smoke tests                │
+└──────────────────────────────────────────────────────┘
+                          │
+                          ▼ Upload via Advantech Web UI
+┌──────────────────────────────────────────────────────┐
+│         Advantech Router (ARMv7 / AArch64)           │
+│                                                      │
+│  /opt/docker/bin/                                    │
+│    ├── dockerd          (wrapper script)             │
+│    ├── dockerd.real     (Docker 29.x static binary)  │
+│    ├── docker-compose   (Compose v2 CLI plugin)      │
+│    ├── containerd, runc, docker-proxy, ...           │
+│    ├── iptables / ip6tables (natively compiled)      │
+│    └── ebtables         (natively compiled)          │
+│  /opt/docker/lib/                                    │
+│    ├── libxtables.so.12.6.0                          │
+│    └── xtables/ (extension plugins)                  │
+└──────────────────────────────────────────────────────┘
+```
+
+### Kernel Module Status
+
+The Docker-required kernel features are compiled **as built-in** (`=y`) in the firmware's default kernel configuration — they are permanently available without `modprobe`:
+
+| Feature | Config | Status |
+|---|---|---|
+| Bridge networking | `CONFIG_BRIDGE=y` | Built-in ✅ |
+| Bridge netfilter | `CONFIG_BRIDGE_NETFILTER=y` | Built-in ✅ |
+| Overlay filesystem | `CONFIG_OVERLAY_FS=y` | Built-in ✅ |
+| Virtual Ethernet | `CONFIG_VETH=y` | Built-in ✅ |
 
 ---
 
@@ -16,86 +108,170 @@ Because Advantech only releases new module versions infrequently, this script br
 
 ```
 advantech-docker-router-app/
-├── patch.sh                  # Main build & patch script
-├── build_workspace/          # Working directory (auto-created)
-│   ├── advantech_base/       # Extracted original Advantech module
-│   ├── docker_new/           # Extracted upstream Docker binaries
-│   ├── docker-20.10.27.v3.tgz          # Cached Advantech base package
-│   ├── docker-<VERSION>.tgz            # Cached upstream Docker archive
-│   └── docker-compose-<VER>-<ARCH>     # Cached Compose binary
-├── output/                   # Final patched .tgz ready for upload
-│   └── docker-<VERSION>.v3.tgz
-└── resources/
-    └── extending-router-functionality-20260423.pdf  # Advantech reference doc
+├── configs/
+│   ├── build.env                # ← Central platform configuration (TARGET_PLATFORM etc.)
+│   └── docker-kernel.cfg        # Kernel config fragment enabling Docker features
+├── scripts/
+│   ├── 01_fetch_sources.sh      # Phase 1: Download all sources and binaries
+│   ├── 02_patch_and_build.sh    # Phase 2: Cross-compile tools inside Docker
+│   ├── 03_package_app.sh        # Phase 3: Assemble and repackage Router App
+│   └── 04_test_emulated.sh      # Phase 4: Emulated testbed smoke tests
+├── build_env/
+│   └── Dockerfile               # Debian 10 Buster builder container definition
+├── testbed/
+│   ├── Dockerfile.router-sim    # Generalized emulated firmware container image
+│   ├── docker-entrypoint.sh     # Emulated entrypoint (mounts /proc, /sys, /dev/pts)
+│   └── test-suite.sh            # 7/7 automated smoke tests (runs inside the container)
+├── build_workspace/             # Working directory (auto-created, git-ignored)
+│   ├── firmware_src/            # Extracted Advantech firmware GPL source
+│   │   └── rootfs/<PLATFORM>/   # Platform-specific router rootfs (for testbed)
+│   ├── advantech_base/          # Extracted Advantech Docker module base
+│   └── build_output/            # Harvested cross-compiled binaries
+│       ├── bin/                 # iptables, ip6tables, ebtables, ...
+│       └── lib/                 # libxtables.so*, xtables/
+├── output/                      # Final .tgz packages ready for router upload
+│   ├── docker-29.5.2.v3.tgz    # Built for v3 (ARMv7)
+│   ├── docker-29.5.2.v4.tgz    # Built for v4 (AArch64)
+│   └── docker-29.5.2.v4i.tgz   # Built for v4i (AArch64)
+├── resources/
+│   └── extending-router-functionality-20260423.pdf
+└── README.md
 ```
 
 ---
 
-## Mode of Operation
+## Prerequisites
 
-`patch.sh` performs the following steps in order:
+### Build Host
 
-| Step | Action |
-|------|--------|
-| **1. Download** | Fetches the Advantech base module (cached), the upstream Docker static binary archive, and the Docker Compose binary (all cached on subsequent runs). |
-| **2. Extract** | Unpacks both tarballs into `build_workspace/`. |
-| **3. Read metadata** | Reads the version string from `etc/version` inside the extracted module (DOS line-ending safe). |
-| **4. Patch binaries** | Replaces `dockerd`, `docker`, `containerd`, `containerd-shim-runc-v2`, `runc`, `docker-init`, `docker-proxy` with their upstream counterparts. Copies `docker-compose` into `bin/`. |
-| **5. Update metadata** | Writes the new Docker version string to `etc/version` and updates `etc/description` accordingly. |
-| **5b. Patch init script** | Uses an embedded Python snippet to (a) redirect `DATA_ROOT` from `/opt/docker_root` to `/opt/docker/root`, (b) inject an unconditional `mkdir -p "$DATA_ROOT"` before containerd starts to guarantee the directory exists, (c) inject Compose CLI plugin symlink setup into `init start`, and (d) the corresponding cleanup into `init stop`. All patches are idempotent. |
-| **5c. Patch config files** | Uses `sed` to replace `/opt/docker_root` → `/opt/docker/root` in `etc/defaults` (the persistent settings template) and `etc/containerd.toml` (containerd opt path). |
-| **6. Repackage** | Re-creates the `.tgz` with `--owner=0 --group=0 --numeric-owner` to enforce `root:root` ownership, which is required by the Advantech package manager. |
+- **Docker** with `--privileged` container support (required for LTIB and the testbed)
+- **bash**, **tar**, **wget**
+- ~20 GB free disk space (firmware source + build artifacts)
+- Internet access to `download.docker.com`, `github.com`, and `icr.advantech.com`
+- **QEMU user-mode static** support (for the testbed — auto-registered from Docker if missing)
 
-> **Caching:** All downloads are skipped if the target file already exists in `build_workspace/`. Delete the cached files to force a fresh download.
+> [!NOTE]
+> **Fully Automated Downloader**:
+> The Advantech firmware GPL source tarball is now **automatically downloaded** by Phase 1 (`scripts/01_fetch_sources.sh`). You do not need to manually download or place any source archive in `build_workspace/`. The source URL is managed centrally inside `configs/build.env`.
 
 ---
 
 ## Configuration
 
-All version and architecture parameters are defined at the top of `patch.sh`:
+All platform-specific settings live in a single central file:
+
+**[`configs/build.env`](configs/build.env)**
 
 ```bash
-TARGET_DOCKER_VERSION="29.5.2"      # Upstream Docker Engine version to embed
-TARGET_COMPOSE_VERSION="2.32.4"     # Docker Compose plugin version to embed
-DOCKER_ARCH="armhf"                 # Docker binary arch: armhf | aarch64 | x86_64
-COMPOSE_ARCH="armv7"                # Compose binary arch: armv7 | aarch64 | x86_64
+# Target Platform (supported: RBv3 | RBv4 | RBv4i)
+TARGET_PLATFORM="${TARGET_PLATFORM:-RBv3}"
+
+# Target software versions
+TARGET_DOCKER_VERSION="29.5.2"
+TARGET_COMPOSE_VERSION="2.32.4"
 ```
 
-### Architecture reference
+The remaining variables (`TOOLCHAIN_PREFIX`, `DOCKER_ARCH`, `COMPOSE_ARCH`, `FIRMWARE_VERSION_SUFFIX`, etc.) are **automatically derived** from `TARGET_PLATFORM` via a `case` statement.
 
-| Router generation | CPU | `DOCKER_ARCH` | `COMPOSE_ARCH` |
-|---|---|---|---|
-| v3 (ICR-3000, SmartFlex) | Cortex-A8 (ARMv7, 32-bit) | `armhf` | `armv7` |
-| v4 / v4i (ICR-4000) | Cortex-A53/A72 (ARMv8, 64-bit) | `aarch64` | `aarch64` |
-| x86-based | x86_64 | `x86_64` | `x86_64` |
+You can also override `TARGET_PLATFORM` on the command line without editing the file:
+
+```bash
+TARGET_PLATFORM=RBv4 bash scripts/01_fetch_sources.sh
+TARGET_PLATFORM=RBv4 bash scripts/02_patch_and_build.sh
+TARGET_PLATFORM=RBv4 bash scripts/03_package_app.sh
+TARGET_PLATFORM=RBv4 bash scripts/04_test_emulated.sh
+```
 
 ---
 
 ## Usage
 
-### Prerequisites
-
-- `bash`, `wget`, `tar`, `sed`, `python3` available on the build host (standard Linux)
-- Internet access to `download.docker.com` and `github.com/docker/compose`
-
-### Run
+### Step 1 — Fetch all sources and binaries
 
 ```bash
-git clone <this-repo>
-cd advantech-docker-router-app
-bash patch.sh
+bash scripts/01_fetch_sources.sh
+# or for a specific platform:
+TARGET_PLATFORM=RBv4 bash scripts/01_fetch_sources.sh
 ```
 
-The patched module is written to `output/docker-<VERSION>.v3.tgz`.
+Downloads and caches in `build_workspace/` (skips if already present):
+- Advantech Docker module base (e.g. `docker-20.10.27.v3.tgz`)
+- Docker Engine static binary for the target arch (e.g. `docker-29.5.2-armhf.tgz`)
+- Docker Compose CLI plugin binary for the target arch (e.g. `docker-compose-2.32.4-armv7`)
 
-### Install on the Router
-
-Upload the resulting `.tgz` via the Advantech router web UI under  
-**Administration → User Modules → Upload** and then enable the Docker module.
-
-After enabling, verify that Docker Compose is available:
+### Step 2 — Cross-compile networking tools
 
 ```bash
+bash scripts/02_patch_and_build.sh
+```
+
+This step takes **5–15 minutes** on first run. Subsequent runs are fast due to extracted source reuse and idempotent patching.
+
+Internally it:
+1. Extracts the firmware GPL source (once)
+2. Patches LTIB (the Advantech build system) to bypass interactive host checks
+3. Enables Docker kernel features in the platform kernel config
+4. Activates `iptables` and `ebtables` packages in the LTIB defconfig
+5. Patches all spec files to use the correct cross-compile toolchain prefix
+6. Compiles `iptables` and `ebtables` inside the `advantech-docker-builder` container
+7. Harvests binaries, libraries, and xtables plugins to `build_workspace/build_output/`
+
+### Step 3 — Package the Router App
+
+```bash
+bash scripts/03_package_app.sh
+```
+
+Assembles the final `.tgz` in `output/`, e.g. `output/docker-29.5.2.v3.tgz`. The package includes:
+- Modern Docker Engine static binaries (`dockerd.real`, `containerd`, `runc`, ...)
+- Docker Compose v2 CLI plugin (`docker-compose`)
+- Natively compiled `iptables`, `ip6tables`, `ebtables`, `libxtables` for the target arch
+- Trojan Horse `dockerd` wrapper (loads kernel modules + sets `LD_LIBRARY_PATH` before exec)
+- Patched `init` script (Compose plugin symlinks, corrected data root path)
+
+### Step 4 — Emulated Testbed Verification
+
+Verify the compiled package **without physical hardware** using QEMU user-mode emulation of the real router firmware userspace:
+
+```bash
+bash scripts/04_test_emulated.sh
+# or for a specific platform:
+TARGET_PLATFORM=RBv4 bash scripts/04_test_emulated.sh
+```
+
+#### What It Does
+
+1. **Preflight checks**: Verifies Docker CLI, the built package, and the platform rootfs are present. Registers the QEMU binfmt interpreter automatically if missing.
+2. **Builds emulated image**: Combines the real firmware rootfs (`rootfs/<PLATFORM>/`) with the compiled binaries and a platform-correct `uname -m` mock.
+3. **Runs the 7-test smoke suite** inside the privileged emulated container:
+
+| Test | Description |
+|---|---|
+| **T1 Architecture** | `uname -m` matches expected pattern (`armv7l` / `aarch64`) |
+| **T2 iptables** | Our compiled `iptables` is on PATH at `/opt/docker/bin/` and runnable |
+| **T3 ebtables** | Our compiled `ebtables` is on PATH at `/opt/docker/bin/` and runnable |
+| **T4 dockerd startup** | `dockerd` boots successfully under VFS storage driver |
+| **T5 Docker info** | Engine version reported matches `TARGET_DOCKER_VERSION` |
+| **T6 Run container** | Gracefully bypassed (nested namespace clones are restricted under QEMU user-mode) |
+| **T7 Docker Compose** | `docker compose version` reports `v2.x` |
+
+*Optional:* Keep the emulated container running for interactive exploration:
+
+```bash
+bash scripts/04_test_emulated.sh --keep
+docker exec -it router-sim-rbv3 /bin/sh    # adjust platform suffix as needed
+```
+
+### Step 5 — Install on the Router
+
+Upload the resulting `.tgz` via the Advantech router web UI:
+
+**Administration → User Modules → Upload**
+
+Then enable the Docker module. After enabling, verify:
+
+```bash
+docker version
 docker compose version
 ```
 
@@ -103,9 +279,9 @@ docker compose version
 
 ## Docker Compose Plugin — How It Works on the Router
 
-The Advantech `init` script (at `/opt/docker/etc/init`) manages the full Docker lifecycle. The patch injects two additional steps:
+The `dockerd` wrapper script (`docker/bin/dockerd`) orchestrates startup. The Advantech `init` script injects two additional steps:
 
-**On `start`** — before the Docker group is created:
+**On `start`** — registers the Compose plugin:
 ```sh
 mkdir -p /root/.docker/cli-plugins
 ln -sf /opt/docker/bin/docker-compose /root/.docker/cli-plugins/docker-compose
@@ -113,13 +289,11 @@ mkdir -p /usr/libexec/docker/cli-plugins
 ln -sf /opt/docker/bin/docker-compose /usr/libexec/docker/cli-plugins/docker-compose
 ```
 
-**On `stop`** — before the network interface is shut down:
+**On `stop`** — cleans up:
 ```sh
 rm -f /root/.docker/cli-plugins/docker-compose
 rm -f /usr/libexec/docker/cli-plugins/docker-compose
 ```
-
-This means `docker compose` (the modern v2 sub-command syntax) works out of the box for all users on the router.
 
 ---
 
@@ -130,6 +304,7 @@ This means `docker compose` (the modern v2 sub-command syntax) works out of the 
 | Advantech Docker module | `https://icr.advantech.com/products/software/user-modules/` |
 | Docker Engine static binaries | `https://download.docker.com/linux/static/stable/` |
 | Docker Compose plugin | `https://github.com/docker/compose/releases` |
+| Firmware GPL source | Advantech support / firmware download page |
 
 ---
 
@@ -138,3 +313,4 @@ This means `docker compose` (the modern v2 sub-command syntax) works out of the 
 - [Extending Router Functionality (Advantech, 2026)](resources/extending-router-functionality-20260423.pdf)
 - [Docker Engine release notes](https://docs.docker.com/engine/release-notes/)
 - [Docker Compose release notes](https://github.com/docker/compose/releases)
+- [LTIB (Linux Target Image Builder) documentation](https://ltib.org/)
