@@ -12,12 +12,19 @@ Advantech ships a Docker user-module for their ICR/SmartFlex router lines that b
 
 - **Missing kernel modules**: `bridge`, `br_netfilter`, `overlay`, `veth` — required for Docker's virtual network stack
 - **Missing userspace firewall tools**: `iptables`, `ebtables` — required for container NAT routing
+- **Incompatible runc**: runc 1.3.x (bundled with Docker 29.x) uses `openat2`/`clone3` syscalls unavailable on the Cortex-A8 kernel shipped with firmware 6.6.x
+- **containerd content-store on tmpfs**: containerd 2.x defaults to `/var/lib/containerd` which sits on a 50 MB `/var` tmpfs — image pulls fail immediately
 
-This toolkit solves both problems for every supported platform:
+- **containerd content-store on tmpfs**: containerd 2.x defaults to `/var/lib/containerd` which sits on a 50 MB `/var` tmpfs — image pulls fail immediately
+
+This toolkit solves all of these problems for every supported platform:
 
 1. **Cross-compiles `iptables` and `ebtables`** for the target architecture from source using LTIB (the Advantech Firmware Build System), driven by the platform-appropriate toolchain
-2. **Assembles a patched Router App** that wraps `dockerd` with a startup script that loads any required modules and exports the compiled tools before starting Docker
-3. **Verifies the result** in a QEMU-emulated reproduction of the real router firmware userspace — no physical hardware required
+2. **Replaces the bundled runc** with v1.1.13 — the newest version compatible with this kernel (`openat2`/`clone3` not available below 1.1.14). runc is intentionally excluded from UPX compression as UPX breaks its early capability/namespace setup.
+3. **Redirects the containerd content-store** to the Docker data-root (SD card or eMMC) via `--root` CLI flag, bypassing the tiny `/var` tmpfs
+4. **UPX-compresses all Docker binaries except runc** so the package stays within the router's 246 MB `/tmp` tmpfs during web UI installation
+5. **Assembles a patched Router App** that wraps `dockerd` with a startup script that loads any required modules and exports the compiled tools before starting Docker
+6. **Verifies the result** in a QEMU-emulated reproduction of the real router firmware userspace — no physical hardware required
 
 ---
 
@@ -41,11 +48,14 @@ Select the target platform by setting `TARGET_PLATFORM` in [`configs/build.env`]
 │                                                      │
 │  configs/build.env      ← Central platform config   │
 │                                                      │
+│  scripts/build_all.sh           ← One-shot Phase 1+2+3  │
+│                                                      │
 │  Phase 1: scripts/01_fetch_sources.sh                │
 │    ├── Downloads Advantech Docker module base .tgz   │
 │    ├── Downloads Docker Engine static binary         │
 │    │   (armhf or aarch64, per TARGET_PLATFORM)       │
-│    └── Downloads Docker Compose plugin               │
+│    ├── Downloads Docker Compose plugin               │
+
 │                                                      │
 │  Phase 2: scripts/02_patch_and_build.sh              │
 │    ├── Extracts firmware GPL source                  │
@@ -61,12 +71,17 @@ Select the target platform by setting `TARGET_PLATFORM` in [`configs/build.env`]
 │  Phase 3: scripts/03_package_app.sh                  │
 │    ├── Extracts Advantech Docker module base         │
 │    ├── Injects modern Docker Engine binaries         │
+│    ├── Replaces bundled runc with pinned v1.1.13     │
 │    ├── Injects Docker Compose plugin                 │
-│    ├── Injects compiled iptables, ebtables, libxtables│
+│    ├── Injects iptables, ebtables as 2 real binaries │
+│    │   + 12 symlinks (minimized footprint)           │
+│    ├── UPX-compresses all binaries (parallel)        │
 │    ├── Wraps dockerd with a startup orchestrator     │
-│    ├── Patches init script (Compose plugin, data root)│
+│    ├── Patches init script:                          │
+│    │   - Compose plugin symlinks                     │
+│    │   - containerd --root → data-root/containerd    │
 │    └── Repackages as docker-<ver>.<suffix>.tgz       │
-│         (e.g. docker-29.5.2.v3.tgz / .v4.tgz)       │
+│         (e.g. docker-29.5.3.v3.tgz / .v4.tgz)       │
 │                                                      │
 │  Phase 4: scripts/04_test_emulated.sh                │
 │    ├── QEMU binfmt registration (auto)               │
@@ -112,6 +127,7 @@ advantech-docker-router-app/
 │   ├── build.env                # ← Central platform configuration (TARGET_PLATFORM etc.)
 │   └── docker-kernel.cfg        # Kernel config fragment enabling Docker features
 ├── scripts/
+│   ├── build_all.sh             # One-shot: runs Phase 1 + 2 + 3 in sequence
 │   ├── 01_fetch_sources.sh      # Phase 1: Download all sources and binaries
 │   ├── 02_patch_and_build.sh    # Phase 2: Cross-compile tools inside Docker
 │   ├── 03_package_app.sh        # Phase 3: Assemble and repackage Router App
@@ -146,6 +162,7 @@ advantech-docker-router-app/
 
 - **Docker** with `--privileged` container support (required for LTIB and the testbed)
 - **bash**, **tar**, **wget**
+- **upx-ucl** — `sudo apt-get install upx-ucl` (required for Phase 3 binary compression)
 - ~20 GB free disk space (firmware source + build artifacts)
 - Internet access to `download.docker.com`, `github.com`, and `icr.advantech.com`
 - **QEMU user-mode static** support (for the testbed — auto-registered from Docker if missing)
@@ -167,8 +184,8 @@ All platform-specific settings live in a single central file:
 TARGET_PLATFORM="${TARGET_PLATFORM:-RBv3}"
 
 # Target software versions
-TARGET_DOCKER_VERSION="29.5.2"
-TARGET_COMPOSE_VERSION="2.32.4"
+TARGET_DOCKER_VERSION="29.5.3"
+TARGET_COMPOSE_VERSION="5.1.4"
 ```
 
 The remaining variables (`TOOLCHAIN_PREFIX`, `DOCKER_ARCH`, `COMPOSE_ARCH`, `FIRMWARE_VERSION_SUFFIX`, etc.) are **automatically derived** from `TARGET_PLATFORM` via a `case` statement.
@@ -176,6 +193,8 @@ The remaining variables (`TOOLCHAIN_PREFIX`, `DOCKER_ARCH`, `COMPOSE_ARCH`, `FIR
 You can also override `TARGET_PLATFORM` on the command line without editing the file:
 
 ```bash
+TARGET_PLATFORM=RBv4 bash scripts/build_all.sh
+# or individually:
 TARGET_PLATFORM=RBv4 bash scripts/01_fetch_sources.sh
 TARGET_PLATFORM=RBv4 bash scripts/02_patch_and_build.sh
 TARGET_PLATFORM=RBv4 bash scripts/03_package_app.sh
@@ -185,6 +204,18 @@ TARGET_PLATFORM=RBv4 bash scripts/04_test_emulated.sh
 ---
 
 ## Usage
+
+### One-shot Build (recommended)
+
+```bash
+bash scripts/build_all.sh
+# or for a specific platform:
+TARGET_PLATFORM=RBv4 bash scripts/build_all.sh
+```
+
+Runs Phase 1 → 2 → 3 in sequence. Phase 2 (cross-compilation) is automatically skipped if `build_workspace/build_output/` already contains binaries. Pass `--force-rebuild` to re-run it unconditionally.
+
+---
 
 ### Step 1 — Fetch all sources and binaries
 
@@ -196,8 +227,9 @@ TARGET_PLATFORM=RBv4 bash scripts/01_fetch_sources.sh
 
 Downloads and caches in `build_workspace/` (skips if already present):
 - Advantech Docker module base (e.g. `docker-20.10.27.v3.tgz`)
-- Docker Engine static binary for the target arch (e.g. `docker-29.5.2-armhf.tgz`)
-- Docker Compose CLI plugin binary for the target arch (e.g. `docker-compose-2.32.4-armv7`)
+- Docker Engine static binary for the target arch (e.g. `docker-29.5.3-armhf.tgz`)
+- Docker Compose CLI plugin binary for the target arch (e.g. `docker-compose-5.1.4-armv7`)
+- runc v1.1.13 for the target arch (e.g. `runc-1.1.13-armhf`) — replaces the kernel-incompatible bundled version
 
 ### Step 2 — Cross-compile networking tools
 
@@ -222,12 +254,17 @@ Internally it:
 bash scripts/03_package_app.sh
 ```
 
-Assembles the final `.tgz` in `output/`, e.g. `output/docker-29.5.2.v3.tgz`. The package includes:
-- Modern Docker Engine static binaries (`dockerd.real`, `containerd`, `runc`, ...)
-- Docker Compose v2 CLI plugin (`docker-compose`)
-- Natively compiled `iptables`, `ip6tables`, `ebtables`, `libxtables` for the target arch
+Requires `upx-ucl` on the build host (`sudo apt-get install upx-ucl`).
+
+Assembles the final `.tgz` in `output/`, e.g. `output/docker-29.5.3.v3.tgz`. The package includes:
+- Modern Docker Engine static binaries (`dockerd.real`, `containerd`, ...) — UPX-compressed
+- runc v1.1.13 — kernel-compatible replacement, **not** UPX-compressed
+- Docker Compose v2 CLI plugin (`docker-compose`) — UPX-compressed
+- Natively compiled `iptables`, `ip6tables`, `ebtables`, `libxtables` for the target arch (minimized: 2 real binaries + 12 symlinks)
 - Trojan Horse `dockerd` wrapper (loads kernel modules + sets `LD_LIBRARY_PATH` before exec)
-- Patched `init` script (Compose plugin symlinks, corrected data root path)
+- Patched `init` script:
+  - Compose plugin symlinks (`/root/.docker/cli-plugins/`, `/usr/libexec/docker/cli-plugins/`)
+  - containerd `--root $DATA_ROOT/containerd` (redirects content-store off the 50 MB `/var` tmpfs)
 
 ### Step 4 — Emulated Testbed Verification
 

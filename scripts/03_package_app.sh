@@ -25,6 +25,13 @@ APP_NAME="docker"
 ADVANTECH_APP_FILE=$(basename "${ADVANTECH_APP_URL}")
 DOCKER_TAR="docker-${TARGET_DOCKER_VERSION}-${DOCKER_ARCH}.tgz"
 COMPOSE_FILE="docker-compose-${TARGET_COMPOSE_VERSION}-${COMPOSE_ARCH}"
+RUNC_FILE="runc-${TARGET_RUNC_VERSION}-${RUNC_ARCH}"
+
+# --- Preflight Checks ---
+if ! command -v upx >/dev/null 2>&1; then
+    echo "❌ Error: 'upx' not found. Install with: sudo apt-get install upx-ucl"
+    exit 1
+fi
 
 echo "🗜️ ======================================================================"
 echo "🗜️ PHASE 3: Repackaging Router App for Platform: ${TARGET_PLATFORM}"
@@ -61,7 +68,14 @@ echo "⚙️  Copying Docker Compose CLI plugin..."
 cp -f "${BUILD_DIR}/${COMPOSE_FILE}" "${TARGET_APP_DIR}/bin/docker-compose"
 chmod 755 "${TARGET_APP_DIR}/bin/docker-compose"
 
-# 4. Rename dockerd to dockerd.real to make space for our Trojan Horse wrapper
+# 4. Replace bundled runc with kernel-compatible version (not UPX-compressed)
+# runc 1.3.x (bundled with Docker 29.x) uses openat2/clone3 syscalls not available
+# on the Cortex-A8 kernel shipped with Advantech firmware 6.6.x.
+echo "⚙️  Replacing bundled runc with kernel-compatible v${TARGET_RUNC_VERSION}..."
+cp -f "${BUILD_DIR}/${RUNC_FILE}" "${TARGET_APP_DIR}/bin/runc"
+chmod 755 "${TARGET_APP_DIR}/bin/runc"
+
+# 5. Rename dockerd to dockerd.real to make space for our Trojan Horse wrapper
 echo "⚙️  Renaming real dockerd to dockerd.real..."
 mv -f "${TARGET_APP_DIR}/bin/dockerd" "${TARGET_APP_DIR}/bin/dockerd.real"
 
@@ -75,12 +89,32 @@ else
     echo "ℹ️  No custom kernel modules found/required in build output modules/."
 fi
 
-# Copy firewall binaries (iptables, ebtables)
-if [ -d "${BUILD_OUTPUT_DIR}/bin" ] && [ "$(ls -A "${BUILD_OUTPUT_DIR}/bin" 2>/dev/null)" ]; then
-    cp -v "${BUILD_OUTPUT_DIR}/bin/"* "${TARGET_APP_DIR}/bin/"
-    chmod 755 "${TARGET_APP_DIR}/bin/"*
-else
-    echo "⚠️ Warning: No firewall binaries found in ${BUILD_OUTPUT_DIR}/bin/!"
+# Copy firewall binaries.
+# md5sum verified: all 13 iptables/ip6tables/* variants are identical copies of
+# xtables-legacy-multi (Phase 2 cp -vL dereferenced symlinks). We ship only 2
+# real binaries and recreate the rest as symlinks to minimize package footprint.
+# *-apply and *-save are shell wrappers not used by Docker — omitted entirely.
+echo "⚙️  Copying firewall binaries (1× xtables-legacy-multi + 1× ebtables + symlinks)..."
+FW_MISSING=0
+for bin in "xtables-legacy-multi" "ebtables"; do
+    if [ -f "${BUILD_OUTPUT_DIR}/bin/${bin}" ]; then
+        cp -v "${BUILD_OUTPUT_DIR}/bin/${bin}" "${TARGET_APP_DIR}/bin/${bin}"
+        chmod 755 "${TARGET_APP_DIR}/bin/${bin}"
+    else
+        echo "⚠️ Warning: Required firewall binary '${bin}' not found in ${BUILD_OUTPUT_DIR}/bin/!"
+        FW_MISSING=1
+    fi
+done
+# All iptables/ip6tables variants are the same multi-call binary
+for link in iptables ip6tables iptables-restore ip6tables-restore \
+            iptables-legacy ip6tables-legacy \
+            iptables-legacy-restore ip6tables-legacy-restore \
+            iptables-legacy-save ip6tables-legacy-save \
+            iptables-save ip6tables-save; do
+    ln -sf xtables-legacy-multi "${TARGET_APP_DIR}/bin/${link}"
+done
+if [ "${FW_MISSING}" = "1" ]; then
+    echo "⚠️ Warning: One or more required firewall binaries were missing — check Phase 2 output."
 fi
 
 # Copy xtables shared libraries and extension folder
@@ -101,7 +135,7 @@ cat > "${WRAPPER_FILE}" << 'EOF_WRAPPER'
 # Auto-loads custom kernel modules and sets library paths before starting dockerd
 # ==============================================================================
 
-/usr/bin/logger -t docker "INFO: Starting dockerd Trojan Horse wrapper (args: $@)"
+/usr/bin/logger -t docker "INFO: Starting dockerd Trojan Horse wrapper (args: $*)"
 
 MODULES_DIR="/opt/docker/lib/modules"
 export LD_LIBRARY_PATH="/opt/docker/lib:$LD_LIBRARY_PATH"
@@ -109,20 +143,14 @@ export LD_LIBRARY_PATH="/opt/docker/lib:$LD_LIBRARY_PATH"
 load_module() {
     MOD_PATH="$1"
     MOD_NAME=$(basename "${MOD_PATH}" .ko)
-    
-    if lsmod | grep -q "^${MOD_NAME}"; then
-        /usr/bin/logger -t docker "DEBUG: Kernel module ${MOD_NAME} is already loaded."
+    if [ ! -f "${MOD_PATH}" ]; then
+        /usr/bin/logger -t docker "WARNING: Kernel module file ${MOD_PATH} not found!"
+        return 0
+    fi
+    if /sbin/insmod "${MOD_PATH}" 2>/dev/null; then
+        /usr/bin/logger -t docker "INFO: Kernel module ${MOD_NAME} loaded."
     else
-        /usr/bin/logger -t docker "INFO: Loading kernel module ${MOD_NAME}..."
-        if [ -f "${MOD_PATH}" ]; then
-            if insmod "${MOD_PATH}"; then
-                /usr/bin/logger -t docker "INFO: Kernel module ${MOD_NAME} loaded successfully."
-            else
-                /usr/bin/logger -t docker "ERROR: Failed to insmod ${MOD_NAME}!"
-            fi
-        else
-            /usr/bin/logger -t docker "WARNING: Kernel module file ${MOD_PATH} not found!"
-        fi
+        /usr/bin/logger -t docker "DEBUG: Kernel module ${MOD_NAME} skipped (already loaded or not needed)."
     fi
 }
 
@@ -134,9 +162,18 @@ load_module "${MODULES_DIR}/br_netfilter.ko"
 load_module "${MODULES_DIR}/veth.ko"
 load_module "${MODULES_DIR}/overlay.ko"
 
-# Execute the real dockerd daemon, forwarding all original command arguments
+# Start dockerd.real as a child process and forward signals back to it.
+# Using exec would replace this shell with dockerd.real, renaming the process
+# so 'killall dockerd' in the init stop section no longer finds it.
+# By keeping the shell alive and forwarding SIGTERM, the init stop works without
+# any extra patches.
+_fwd_term() { kill -TERM "$_real_pid" 2>/dev/null; }
+trap '_fwd_term' TERM INT
+
 /usr/bin/logger -t docker "INFO: Launching real dockerd.real..."
-exec /opt/docker/bin/dockerd.real "$@"
+/opt/docker/bin/dockerd.real "$@" &
+_real_pid=$!
+wait $_real_pid
 EOF_WRAPPER
 
 chmod 755 "${WRAPPER_FILE}"
@@ -144,23 +181,28 @@ chmod 755 "${WRAPPER_FILE}"
 # 7. Apply init script and config file patches
 INIT_FILE="${TARGET_APP_DIR}/etc/init"
 if [ -f "$INIT_FILE" ]; then
-    echo "🩹 Patching init-script for Docker Compose Plugin and Data Root path..."
+    echo "🩹 Patching init-script for Docker Compose Plugin..."
     python3 - << 'EOF_PYTHON'
 with open('build_workspace/advantech_base/docker/etc/init', 'r') as f:
     content = f.read()
-
-# 1) Redirect DATA_ROOT from /opt/docker_root to /opt/docker/root
-content = content.replace('DATA_ROOT="/opt/docker_root"', 'DATA_ROOT="/opt/docker/root"')
 
 # 2) Ensure data root directory exists before containerd starts (idempotent)
 mkdir_target = 'echo -n "  Starting $CONEXEC: "'
 mkdir_insertion = """        echo -n "  Ensuring data root exists: "
         /bin/mkdir -p "$DATA_ROOT"
+        /bin/mkdir -p "$DATA_ROOT/containerd"
         echo "done"
 
 """
 if mkdir_target in content and 'Ensuring data root exists' not in content:
     content = content.replace(mkdir_target, mkdir_insertion + mkdir_target)
+
+# 2b) Pass --root to containerd so it uses MOD_DOCKER_DATA_ROOT (frontend-selected)
+# instead of the compiled-in default /var/lib/containerd (tiny /var tmpfs on this router)
+conexec_target = '$BIN_PATH/$CONEXEC --config /opt/$MODNAME/etc/$CONEXEC.toml'
+conexec_replacement = '$BIN_PATH/$CONEXEC --config /opt/$MODNAME/etc/$CONEXEC.toml --root $DATA_ROOT/containerd'
+if conexec_target in content and '--root $DATA_ROOT' not in content:
+    content = content.replace(conexec_target, conexec_replacement)
 
 # 3) Insert Compose CLI plugin symlinks in start section
 start_target = 'echo -n "  Creating $MODNAME group: "'
@@ -198,11 +240,6 @@ with open('build_workspace/advantech_base/docker/etc/init', 'w') as f:
 EOF_PYTHON
 fi
 
-# Patch data root path in defaults and containerd.toml
-echo "🩹 Patching Data Root path in defaults and containerd.toml (/opt/docker_root -> /opt/docker/root)..."
-sed -i 's|/opt/docker_root|/opt/docker/root|g' "${TARGET_APP_DIR}/etc/defaults"
-sed -i 's|/opt/docker_root|/opt/docker/root|g' "${TARGET_APP_DIR}/etc/containerd.toml"
-
 # 8. Update metadata versions
 VERSION_FILE="${TARGET_APP_DIR}/etc/version"
 DESC_FILE="${TARGET_APP_DIR}/etc/description"
@@ -210,9 +247,21 @@ DESC_FILE="${TARGET_APP_DIR}/etc/description"
 echo "📝 Updating module version strings to ${TARGET_DOCKER_VERSION}..."
 echo -n "${TARGET_DOCKER_VERSION}" > "${VERSION_FILE}"
 
-if [ -f "$DESC_FILE" ]; then
-    sed -i "s|20.10.27|${TARGET_DOCKER_VERSION}|g" "$DESC_FILE"
-fi
+
+# 8b. Compress large Go binaries with UPX to stay within router /tmp tmpfs limit (246 MB)
+echo "📦 Compressing Docker binaries with UPX in parallel (reduces uncompressed size ~50%)..."
+UPX_TARGETS=("dockerd.real" "docker" "containerd" "containerd-shim-runc-v2" "docker-compose" "xtables-legacy-multi" "ebtables")
+
+UPX_PIDS=()
+for bin in "${UPX_TARGETS[@]}"; do
+    if [ -f "${TARGET_APP_DIR}/bin/${bin}" ]; then
+        upx --best --lzma "${TARGET_APP_DIR}/bin/${bin}" &
+        UPX_PIDS+=($!)
+    fi
+done
+for pid in "${UPX_PIDS[@]}"; do
+    wait "$pid" || { echo "❌ UPX failed (PID $pid)"; exit 1; }
+done
 
 # 9. Repackage everything with root:root ownership and numeric IDs
 echo "🗜️ Repackaging Router App (enforcing owner root:root, numeric ID)..."

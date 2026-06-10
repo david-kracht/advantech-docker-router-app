@@ -23,6 +23,8 @@ COMPOSE_FILE="docker-compose-${TARGET_COMPOSE_VERSION}-${COMPOSE_ARCH}"
 
 DOCKER_BINARY_URL="https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/docker-${TARGET_DOCKER_VERSION}.tgz"
 COMPOSE_URL="https://github.com/docker/compose/releases/download/v${TARGET_COMPOSE_VERSION}/docker-compose-linux-${COMPOSE_ARCH}"
+RUNC_FILE="runc-${TARGET_RUNC_VERSION}-${RUNC_ARCH}"
+RUNC_URL="https://github.com/opencontainers/runc/releases/download/v${TARGET_RUNC_VERSION}/runc.${RUNC_ARCH}"
 
 BUILD_DIR="./build_workspace"
 
@@ -66,6 +68,15 @@ if [ -f "${BUILD_DIR}/${COMPOSE_FILE}" ] && [ -s "${BUILD_DIR}/${COMPOSE_FILE}" 
 else
     echo "📥 Downloading Docker Compose ${TARGET_COMPOSE_VERSION} (${COMPOSE_ARCH})..."
     wget -q --show-progress -O "${BUILD_DIR}/${COMPOSE_FILE}" "${COMPOSE_URL}"
+fi
+
+# 5. runc — kernel-compatible version (replaces bundled runc from Docker tarball)
+# Note: runc must NOT be UPX-compressed — UPX breaks runc's early capability/namespace setup.
+if [ -f "${BUILD_DIR}/${RUNC_FILE}" ]; then
+    echo "💾 runc binary already cached: ${RUNC_FILE}"
+else
+    echo "📥 Downloading runc ${TARGET_RUNC_VERSION} (${RUNC_ARCH})..."
+    wget -q --show-progress -O "${BUILD_DIR}/${RUNC_FILE}" "${RUNC_URL}"
 fi
 
 echo "✨ Phase 1 completed! All dependencies fetched and cached in ${BUILD_DIR}/"
